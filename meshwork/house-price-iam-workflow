@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""Run the house-price IAM changes and Flux cutover through Meshwork."""
+
+import argparse
+import configparser
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory, mkstemp
+import time
+
+
+WORKFLOW_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = WORKFLOW_ROOT.parent
+sys.dont_write_bytecode = True
+
+BOOTSTRAP_PROFILE = "kthw-bootstrap"
+APP_PROFILE = "house-price-provisioner"
+APP_NS = ("-n", "house-price")
+APP_CHART = "./deployment/helm/house-price-model"
+APP_VALUES = [f"{APP_CHART[2:]}/{name}" for name in ("values.yaml", "values-kthw-lab.yaml")]
+PLAN_CHANGES = {
+    "bootstrap": {
+        "aws_iam_role.house_price_provisioner": {("create",), ("update",)},
+        "aws_iam_role_policy.house_price_provisioner": {("create",), ("update",)},
+        "aws_s3_bucket_policy.state": {("update",)},
+    },
+    "app": {
+        "aws_iam_role.deploy": {("delete",)},
+        "aws_iam_role_policy.deploy": {("delete",)},
+        "aws_ssm_document.kubernetes_tunnel": {("delete",)},
+    },
+}
+
+
+def run(*command, env=None):
+    result = subprocess.run(command, env=env, text=True, capture_output=True)
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(f"{shlex.join(command)} exited {result.returncode}\n{detail}")
+    return result.stdout.strip()
+
+
+def environment(state, profile):
+    env = os.environ.copy()
+    for name in (
+        "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+        "AWS_SECURITY_TOKEN", "AWS_DEFAULT_PROFILE", "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME", "TF_DATA_DIR",
+    ):
+        env.pop(name, None)
+    env.update(AWS_CONFIG_FILE=state["config"], AWS_PROFILE=profile,
+               AWS_PAGER="", TF_IN_AUTOMATION="1", TF_WORKSPACE="default")
+    if state.get("region") and not (env.get("AWS_REGION") or env.get("AWS_DEFAULT_REGION")):
+        env["AWS_DEFAULT_REGION"] = state["region"]
+    return env
+
+
+def terraform(state, *args, directory=None):
+    return run("terraform", f"-chdir={directory or state['directory']}", *args,
+               env=environment(state, state["profile"]))
+
+
+def identity(state, profile, role):
+    result = json.loads(run("aws", "--profile", profile, "sts", "get-caller-identity",
+                            "--output", "json", env=environment(state, profile)))
+    prefix = f"arn:{state['partition']}:sts::{state['account']}:assumed-role/{role}/"
+    if result["Account"] != state["account"] or not result["Arn"].startswith(prefix):
+        raise RuntimeError(f"{profile} resolved to {result['Arn']}. Expected {prefix}<session>.")
+    return result["Arn"]
+
+
+def preflight(state, flux):
+    if state["phase"] == "cutover":
+        prepare_cutover(state, flux)
+        return
+    source = Path(state["source_config"])
+    if not source.is_file():
+        raise RuntimeError(f"AWS config missing at {source}. From the lab root, run make aws-profiles "
+                           "or pass --aws-config with an existing project config.")
+    contents = source.read_text()
+    config = configparser.ConfigParser(interpolation=None, strict=False)
+    config.read_string(contents)
+    bootstrap = config[f"profile {BOOTSTRAP_PROFILE}"] if config.has_section(
+        f"profile {BOOTSTRAP_PROFILE}") else {}
+    match = re.fullmatch(r"arn:([^:]+):iam::([0-9]{12}):role/OrganizationAccountAccessRole",
+                         bootstrap.get("role_arn", ""))
+    if not match or not bootstrap.get("source_profile"):
+        raise RuntimeError(f"{source} needs a {BOOTSTRAP_PROFILE} role profile with a source_profile.")
+    state["partition"], state["account"] = match.groups()
+
+    aws_config = Path(state["config"])
+    aws_config.write_text(contents)
+    backend = terraform(state, "output", "-raw", "backend_config", directory=state["bootstrap"])
+    account = re.search(r'(?m)^\s*allowed_account_ids\s*=\s*\["([0-9]{12})"\]', backend)
+    region = re.search(r'(?m)^\s*region\s*=\s*"([^"]+)"', backend)
+    if not account or not region or account[1] != state["account"]:
+        raise RuntimeError("The bootstrap profile and existing state-bucket backend must identify the same account.")
+    Path(state["backend"]).write_text(backend + "\n")
+
+    app_section = f"profile {APP_PROFILE}"
+    state["region"] = config.get(app_section, "region", fallback=region[1])
+    app_arn = f"arn:{state['partition']}:iam::{state['account']}:role/{APP_PROFILE}"
+    if not config.has_section(app_section):
+        contents += (f"\n\n[{app_section}]\nrole_arn = {app_arn}\n"
+                     f"source_profile = {bootstrap['source_profile']}\n")
+        aws_config.write_text(contents)
+    elif config.get(app_section, "role_arn", fallback="") != app_arn:
+        raise RuntimeError(f"{app_section} in {source} must assume {app_arn}.")
+
+    role = "OrganizationAccountAccessRole" if state["phase"] == "bootstrap" else APP_PROFILE
+    state["identity"] = identity(state, state["profile"], role)
+
+
+def lab_kubectl(state):
+    kube = ("kubectl", "--kubeconfig", state["kubeconfig"], "--request-timeout=15s")
+    if run(*kube, "config", "current-context") != "kubernetes-the-hard-way":
+        raise RuntimeError("Expected the kubernetes-the-hard-way context. Use the lab kubeconfig.")
+    return kube
+
+
+def prepare_cutover(state, flux):
+    kube = lab_kubectl(state)
+    source = json.loads(run(*kube, *APP_NS, "get", "gitrepository", "house-price", "-o", "json"))
+    spec = source["spec"]
+    if spec["url"] != flux.REPOSITORY or spec.get("ref") != {"branch": "main"} or spec.get("suspend"):
+        raise RuntimeError("Expected an active Flux source tracking house-price-predictor main.")
+    cmd = flux.Commands(state)
+    if cmd.kubectl("argo-crd", "get", "crd", flux.APPLICATION, "--ignore-not-found", "-o", "name") and flux.read_application(cmd, "argo-app"):
+        raise RuntimeError("Argo CD still manages house-price. Use the Flux migration procedure first.")
+
+    repo = Path(state["backend"]).with_name("published-app.git")
+    run("git", "init", "--bare", "--quiet", str(repo))
+    git = ("git", "-C", str(repo))
+    run(*git, "-c", "credential.interactive=never", "fetch", "--quiet", "--depth=1",
+        "--no-tags", flux.REPOSITORY, "refs/heads/main", env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    state["revision"] = run(*git, "rev-parse", "FETCH_HEAD")
+    for path in (f"{APP_CHART[2:]}/Chart.yaml", *APP_VALUES):
+        try:
+            run(*git, "cat-file", "-e", f"{state['revision']}:{path}")
+        except RuntimeError as error:
+            raise RuntimeError(f"Publish the app changes to main first. Published main is missing {path}.") from error
+
+    run(*kube, *APP_NS, "get", "helmrelease", "house-price", "-o", "name")
+
+
+def cutover(state, flux):
+    cmd = flux.Commands(state)
+    cmd.run("suspend-helm", "flux", "suspend", "helmrelease", "house-price", *APP_NS)
+    cmd.kubectl("apply-apps", "apply", "--server-side", "-k", "gitops/flux/apps")
+    cmd.run("reconcile-source", "flux", "reconcile", "source", "git", "house-price", *APP_NS,
+            "--timeout=3m", timeout=200)
+    revision = cmd.kubectl("source-revision", *APP_NS, "get", "gitrepository", "house-price",
+                           "-o", "jsonpath={.status.artifact.revision}")
+    if revision != f"main@sha1:{state['revision']}":
+        raise RuntimeError("Git main changed during cutover. Rerun cutover to verify the new revision.")
+    cmd.run("resume-helm", "flux", "resume", "helmrelease", "house-price", *APP_NS,
+            "--timeout=10m", timeout=630)
+    cmd.run("reconcile-helm", "flux", "reconcile", "helmrelease", "house-price", *APP_NS,
+            "--timeout=10m", timeout=630)
+
+
+def check_flux(state):
+    release = json.loads(run(*lab_kubectl(state), *APP_NS, "get", "helmrelease", "house-price", "-o", "json"))
+    spec = release["spec"]
+    status = release.get("status", {})
+    current = status.get("observedGeneration") == release["metadata"]["generation"]
+    ready = any(item["type"] == "Ready" and item["status"] == "True" for item in status.get("conditions", []))
+    chart = spec["chart"]["spec"]
+    if spec.get("suspend") or chart["chart"] != APP_CHART or chart.get("valuesFiles") != APP_VALUES or not (current and ready):
+        raise RuntimeError("Finish the Flux chart cutover and wait for the house-price release to become ready.")
+
+
+def check_plan(state, plan):
+    proposed = json.loads(terraform(state, "show", "-json", str(plan)))
+    allowed = PLAN_CHANGES[state["phase"]]
+    unexpected = []
+    for resource in proposed.get("resource_changes", []):
+        actions = tuple(resource["change"]["actions"])
+        address = resource["address"]
+        if actions not in {("no-op",), ("read",)} and actions not in allowed.get(address, set()):
+            unexpected.append(f"{address} ({', '.join(actions)})")
+    if unexpected:
+        raise RuntimeError("Review unexpected plan changes with terraform show before proceeding:\n"
+                           + "\n".join(unexpected) + f"\nSaved plan: {plan}")
+
+
+def reconcile(state, flux):
+    if state["phase"] == "cutover":
+        cutover(state, flux)
+        return
+    init = []
+    if state["phase"] == "app":
+        init = ["-reconfigure", f"-backend-config={state['backend']}"]
+    terraform(state, "init", "-input=false", "-no-color", *init)
+    if state["phase"] == "app" and not terraform(state, "state", "list"):
+        raise RuntimeError("The configured S3 backend has no app resources. Check the existing state before planning.")
+
+    plan = state.get("plan")
+    if plan:
+        plan = Path(plan)
+        expected = Path(state["directory"]) / ".terraform"
+        if plan.parent != expected or not plan.name.startswith(f"house-price-{state['phase']}-"):
+            raise RuntimeError("Pass the saved plan path printed by this workflow for the same phase.")
+        check_plan(state, plan)
+        if state["phase"] == "app":
+            check_flux(state)
+        state["summary"] = terraform(state, "apply", "-input=false", "-no-color", "-lock-timeout=60s", str(plan))
+        return
+
+    fd, filename = mkstemp(prefix=f"house-price-{state['phase']}-", suffix=".tfplan",
+                           dir=Path(state["directory"]) / ".terraform")
+    os.close(fd)
+    plan = Path(filename)
+    try:
+        terraform(state, "plan", "-input=false", "-no-color", "-lock-timeout=60s", f"-out={plan}")
+    except RuntimeError:
+        plan.unlink(missing_ok=True)
+        raise
+    plan.chmod(0o600)
+    state["preview"] = terraform(state, "show", "-no-color", str(plan))
+    check_plan(state, plan)
+    state["saved_plan"] = str(plan)
+
+
+def verify(state, flux):
+    if state["phase"] == "cutover":
+        check_flux(state)
+        flux.verify(state, flux.Commands(state))
+        return
+    if state["phase"] != "bootstrap" or not state.get("plan"):
+        return
+    for attempt in range(5):
+        try:
+            state["app_identity"] = identity(state, APP_PROFILE, APP_PROFILE)
+            return
+        except RuntimeError as error:
+            if "AccessDenied" not in str(error) or attempt == 4:
+                raise RuntimeError(f"Bootstrap apply completed. App role verification failed.\n{error}") from error
+            time.sleep(3)
+
+
+STAGES = {
+    "preflight": ("request", "checked", preflight),
+    "reconcile": ("checked", "reconciled", reconcile),
+    "verify": ("reconciled", "report", verify),
+}
+
+
+def step(name):
+    state = json.loads(Path("input.json").read_text())
+    if "error" not in state:
+        print(f"Running {name}", file=sys.stderr, flush=True)
+        errors = (OSError, RuntimeError, ValueError, KeyError, configparser.Error, ImportError)
+        try:
+            flux = None
+            if state["phase"] == "cutover":
+                sys.path.insert(0, state["flux_helpers"])
+                import steps as flux
+                errors += (flux.WorkflowError,)
+            STAGES[name][2](state, flux)
+        except errors as error:
+            state["error"] = f"{name}: {error}"
+    Path("output.json").write_text(json.dumps(state))
+
+
+def execute(work, state):
+    shutil.copyfile(WORKFLOW_ROOT / "house-price-iam/graph.house-price-iam.meshwork.yaml",
+                    work / "graph.house-price-iam.meshwork.yaml")
+    request = json.dumps(state).encode()
+    (work / "request.json").write_bytes(request)
+    (work / "run.scenario.house-price-iam.meshwork.yaml").write_text(json.dumps({
+        "graph": "house-price-iam", "name": state["phase"],
+        "marking": {"request": hashlib.sha256(request).hexdigest()},
+    }))
+    (work / "subprocess.yaml").write_text(json.dumps({
+        "implementations": {
+            f"house-price-iam.{name}": {
+                "argv": [sys.executable, str(Path(__file__).resolve()), "_step", name],
+                "inputs": {start: "input.json"}, "outputs": {end: "output.json"},
+            }
+            for name, (start, end, unused) in STAGES.items()
+        },
+        "inputs": {"request": "request.json"}, "outputs": {"report": "report.json"},
+    }))
+    subprocess.run(["meshwork", "execute", "--scenario", str(work / "run.scenario.house-price-iam.meshwork.yaml"),
+                    "--subprocess", str(work / "subprocess.yaml"), str(work)], check=True,
+                   stdout=subprocess.DEVNULL)
+    return json.loads((work / "report.json").read_text())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", choices=("bootstrap", "cutover", "app"))
+    parser.add_argument("--lab-repo", type=Path, default=REPO_ROOT.with_name("kubernetes-the-hard-way"),
+                        help="lab checkout containing the bootstrap state and Flux workflow")
+    parser.add_argument("--aws-config", type=Path, help="default: project.awsconfig in the lab Terraform directory")
+    parser.add_argument("--app-repo", type=Path, default=REPO_ROOT)
+    parser.add_argument("--kubeconfig", type=Path, default=Path.home() / ".kube/kthw-aws.yaml")
+    parser.add_argument("--apply", type=Path, metavar="REVIEWED_PLAN", help="apply the saved plan instead of planning")
+    args = parser.parse_args()
+    app = args.phase == "app"
+    moving_chart = args.phase == "cutover"
+    lab_repo = args.lab_repo.expanduser().resolve()
+    lab_terraform = lab_repo / "infrastructure/terraform"
+    bootstrap = lab_terraform / "state-bucket"
+    flux_helpers = lab_repo / "meshwork/flux"
+    source_config = args.aws_config or lab_terraform / "project.awsconfig"
+    directory = args.app_repo.expanduser().resolve() / "deployment/terraform" if app else bootstrap
+    if moving_chart and args.apply:
+        parser.error("cutover takes no Terraform plan")
+    if moving_chart and not (flux_helpers / "steps.py").is_file():
+        parser.error(f"Flux workflow helpers not found at {flux_helpers}. Check --lab-repo.")
+    if not moving_chart and not (directory / "main.tf").is_file():
+        parser.error(f"Terraform root not found at {directory}")
+    if args.apply and not args.apply.expanduser().is_file():
+        parser.error(f"Saved plan not found: {args.apply}")
+    try:
+        with TemporaryDirectory(prefix="house-price-iam-") as tmp:
+            work = Path(tmp)
+            report = execute(work, {
+                "phase": args.phase, "directory": str(directory),
+                "mode": "apply", "commands": [],
+                "profile": APP_PROFILE if app else BOOTSTRAP_PROFILE,
+                "source_config": str(source_config.expanduser().resolve()),
+                "bootstrap": str(bootstrap), "flux_helpers": str(flux_helpers),
+                "config": str(work / "project.awsconfig"),
+                "backend": str(work / "app.s3.tfbackend"),
+                "plan": str(args.apply.expanduser().resolve()) if args.apply else None,
+                "kubeconfig": str(args.kubeconfig.expanduser().resolve()),
+            })
+        if "error" in report:
+            print(report["error"], file=sys.stderr)
+            if moving_chart and any(event["step"] == "suspend-helm" for event in report["commands"]):
+                print("Inspect the release and rerun cutover after correcting the error. The release may be suspended.",
+                      file=sys.stderr)
+            return 1
+        if moving_chart:
+            print(f'Flux reconciled {report["revision"]} and the prediction passed.')
+            return 0
+        print(f'AWS identity: {report["identity"]}')
+        if args.apply:
+            print(report["summary"])
+            if "app_identity" in report:
+                print(f'App role verified: {report["app_identity"]}')
+        else:
+            print(report["preview"])
+            print(f'\nSaved plan: {report["saved_plan"]}')
+        return 0
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        print(error, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "_step":
+        step(sys.argv[2])
+    else:
+        sys.exit(main())

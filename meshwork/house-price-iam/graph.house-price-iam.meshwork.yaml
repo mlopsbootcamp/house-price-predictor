@@ -1,0 +1,20 @@
+namespace: /house-price-iam
+places:
+  request: HousePriceIAMRequest
+  checked: HousePriceIAMState
+  reconciled: HousePriceIAMState
+  report: HousePriceIAMReport
+transitions:
+  preflight:
+    implementation: house-price-iam.preflight
+  reconcile:
+    implementation: house-price-iam.reconcile
+  verify:
+    implementation: house-price-iam.verify
+arcs:
+  - [request, preflight]
+  - [preflight, checked]
+  - [checked, reconcile]
+  - [reconcile, reconciled]
+  - [reconciled, verify]
+  - [verify, report]

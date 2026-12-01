@@ -19,6 +19,7 @@ house-price-predictor/
 │   ├── helm/               # Application Helm chart and deployment scripts
 │   ├── mlflow/             # Docker Compose setup for MLflow
 │   └── terraform/         # AWS configuration for the application
+├── meshwork/               # House-price IAM and rollout workflow
 ├── models/                 # Trained models and preprocessors
 ├── notebooks/              # Optional Jupyter notebooks for experimentation
 ├── src/

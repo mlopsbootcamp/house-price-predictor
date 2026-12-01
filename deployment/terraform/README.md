@@ -9,6 +9,24 @@ owns that provider. For existing state, applying the GitOps migration removes
 the dedicated legacy role, its inline policy, and its SSM tunnel document.
 Review the plan against the existing backend before applying.
 
+## Run the Meshwork workflow
+
+From the app repository root, use
+[`meshwork/house-price-iam-workflow`](../../meshwork/house-price-iam-workflow).
+It looks for the lab's Terraform state, AWS config, and Flux workflow in a
+sibling `kubernetes-the-hard-way` checkout. Use `--lab-repo /path/to/lab`
+for a different checkout.
+
+1. Run `meshwork/house-price-iam-workflow bootstrap`, review the plan, and
+   pass its saved path to `meshwork/house-price-iam-workflow bootstrap --apply`.
+   If bootstrap has already verified the app role, continue to the cutover.
+2. Merge the chart move into the app's `main` branch. Keep `make kube-tunnel`
+   running from the lab repo, then run `meshwork/house-price-iam-workflow cutover`
+   from the app repo.
+3. Once the cutover passes and older CI jobs that use the legacy role are
+   disabled, run `meshwork/house-price-iam-workflow app`. Review the cleanup
+   plan and pass its saved path to `meshwork/house-price-iam-workflow app --apply`.
+
 ## Configure the AWS profile
 
 The S3 backend and AWS provider use `house-price-provisioner`. For the lab,
