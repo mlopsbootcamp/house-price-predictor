@@ -1,6 +1,7 @@
 
 price,sqft,bedrooms,bathrooms,location,year_built,condition
 495000,1527,2,1.5,Suburb,1956,Good
+502000,1850,3,2,Downtown,1972,Excellent
 752000,2526,3,2.5,Downtown,1998,Excellent
 319000,1622,2,1.5,Rural,1975,Fair
 1210000,3102,4,3.0,Waterfront,2005,Excellent
