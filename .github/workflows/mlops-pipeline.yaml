@@ -14,7 +14,7 @@ on:
       - 'configs/**'
       - 'data/**'
       - 'src/**'
-      - 'deployment/kubernetes/scripts/check-api-image.sh'
+      - 'deployment/helm/scripts/check-api-image.sh'
   workflow_dispatch:
     inputs:
       run_all:
@@ -197,7 +197,7 @@ jobs:
         set -euo pipefail
         image="house-price-model:$GITHUB_SHA"
         docker build --tag "$image" --file Dockerfile .
-        deployment/kubernetes/scripts/check-api-image.sh "$image"
+        deployment/helm/scripts/check-api-image.sh "$image"
 
     - name: Log in to Docker Hub
       if: >-
@@ -295,7 +295,7 @@ jobs:
           [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
         fi
         printf 'Smoke-testing the API at %s@%s.\n' "$IMAGE_REPOSITORY" "$digest"
-        deployment/kubernetes/scripts/check-api-image.sh "$IMAGE_REPOSITORY@$digest"
+        deployment/helm/scripts/check-api-image.sh "$IMAGE_REPOSITORY@$digest"
         printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
     - name: Pin the tested digest, validate Helm, and update main
       env:
@@ -308,7 +308,7 @@ jobs:
         fi
         printf 'Image source: %s\n' "$source"
         printf '## Kubernetes lab promotion\n\n- Image source: %s\n' "$source" >> "$GITHUB_STEP_SUMMARY"
-        deployment/kubernetes/scripts/promote-lab-image.sh "$IMAGE_REPOSITORY" "${PUBLISHED_DIGEST:-$EXISTING_DIGEST}"
+        deployment/helm/scripts/promote-lab-image.sh "$IMAGE_REPOSITORY" "${PUBLISHED_DIGEST:-$EXISTING_DIGEST}"
 
   publish-version:
     if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
@@ -329,7 +329,7 @@ jobs:
           echo '::error::Push the version tag from a commit on main.'
           exit 1
         fi
-        values=deployment/kubernetes/house-price-model/values-kthw-lab.yaml
+        values=deployment/helm/house-price-model/values-kthw-lab.yaml
         repository=$(yq -r '.api.image.repository' "$values")
         digest=$(yq -r '.api.image.digest' "$values")
         if [[ $repository != "$IMAGE_REPOSITORY" || ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then

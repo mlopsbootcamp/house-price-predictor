@@ -19,7 +19,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Lint and render the lab chart
-        run: deployment/kubernetes/scripts/validate-lab-chart.sh
+        run: deployment/helm/scripts/validate-lab-chart.sh
 
   report-promotion:
     name: Report promotion status

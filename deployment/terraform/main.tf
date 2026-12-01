@@ -3,7 +3,7 @@ terraform {
 
   backend "s3" {
     key          = "house-price-predictor/terraform.tfstate"
-    profile      = "kthw-provisioner"
+    profile      = "house-price-provisioner"
     encrypt      = true
     use_lockfile = true
   }
@@ -20,6 +20,7 @@ terraform {
 }
 
 provider "aws" {
+  profile             = "house-price-provisioner"
   region              = local.aws_region
   allowed_account_ids = var.aws_account_id == null ? null : [var.aws_account_id]
 }

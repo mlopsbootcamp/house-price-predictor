@@ -9,7 +9,7 @@ if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
 fi
 export API_IMAGE_REPOSITORY="$repository" API_IMAGE_DIGEST="$digest"
 image="$repository@$digest"
-values=deployment/kubernetes/house-price-model/values-kthw-lab.yaml
+values=deployment/helm/house-price-model/values-kthw-lab.yaml
 check_workflow=helm-validate.yaml
 
 summarize() {

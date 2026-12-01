@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-chart=deployment/kubernetes/house-price-model
+chart=deployment/helm/house-price-model
 values=$chart/values-kthw-lab.yaml
 helm lint "$chart" --strict --values "$values"
 rendered=$(helm template house-price "$chart" --namespace house-price --values "$values")

@@ -1,4 +1,4 @@
-# Kubernetes deployment
+# Helm deployment
 
 The Helm chart runs the FastAPI inference service and the Streamlit UI.
 It uses two public Docker Hub images for Linux AMD64 workers:
@@ -13,7 +13,7 @@ From the repository root, with Helm installed and your Kubernetes context
 pointing at the target cluster, run:
 
 ```bash
-helm upgrade --install house-price ./deployment/kubernetes/house-price-model \
+helm upgrade --install house-price ./deployment/helm/house-price-model \
   --namespace default --wait --timeout 5m
 ```
 
@@ -38,7 +38,7 @@ To roll out a different published model, override `api.image.tag` using its
 seven-character SHA:
 
 ```bash
-helm upgrade --install house-price ./deployment/kubernetes/house-price-model \
+helm upgrade --install house-price ./deployment/helm/house-price-model \
   --namespace default --wait --timeout 5m --set-string api.image.tag=YOUR_COMMIT_SHA
 ```
 
@@ -49,9 +49,16 @@ published UI tag.
 
 ## Kubernetes The Hard Way GitOps deployment
 
-Argo CD reconciles the `house-price` release in the `house-price` namespace
-using [values-kthw-lab.yaml](house-price-model/values-kthw-lab.yaml). The
-chart accepts an image digest or a tag. The lab pins both images by digest.
+Flux reconciles the `house-price` release in the `house-price` namespace on
+the current lab setup. Older labs use Argo CD. Both use
+[values-kthw-lab.yaml](house-price-model/values-kthw-lab.yaml). The chart
+accepts an image digest or a tag. The lab pins both images by digest.
+
+Coordinate the chart move with the lab repository's GitOps configuration.
+For Argo CD, update `Application.spec.source.path` to
+`deployment/helm/house-price-model`. For Flux, update
+`HelmRelease.spec.chart.spec.chart` and both entries in
+`HelmRelease.spec.chart.spec.valuesFiles` to use the new chart directory.
 
 The [MLOps workflow](../../.github/workflows/mlops-pipeline.yaml) processes
 data, trains the model, builds the API image, and smoke-tests a prediction
@@ -76,7 +83,7 @@ blank looks for an image tagged with the selected commit SHA.
 
 The promotion job uses its GitHub token to validate the prospective commit on
 a temporary branch. It advances `main` after the required **Validate lab Helm
-chart** check passes. Argo CD applies that Git revision when the lab is
+chart** check passes. The GitOps controller applies that revision when the lab is
 online. Revert the promotion commit in Git to restore the prior digest.
 
 Configure the repository's `DOCKERHUB_USERNAME` variable and

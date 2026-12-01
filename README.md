@@ -16,7 +16,9 @@ house-price-predictor/
 ├── configs/                # YAML-based configuration for models
 ├── data/                   # Raw and processed datasets
 ├── deployment/
-│   └── mlflow/             # Docker Compose setup for MLflow
+│   ├── helm/               # Application Helm chart and deployment scripts
+│   ├── mlflow/             # Docker Compose setup for MLflow
+│   └── terraform/         # AWS configuration for the application
 ├── models/                 # Trained models and preprocessors
 ├── notebooks/              # Optional Jupyter notebooks for experimentation
 ├── src/
@@ -26,6 +28,9 @@ house-price-predictor/
 ├── requirements.txt        # Python dependencies
 └── README.md               # You’re here!
 ```
+
+See the [Helm deployment guide](deployment/helm/README.md) and the
+[Terraform AWS profile setup](deployment/terraform/README.md).
 
 ---
 
